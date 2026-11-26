@@ -198,7 +198,18 @@ class Batcher:
             self.events.emit(
                 "round_committed",
                 batch_size=size,
-                samples=[{"job_id": job.id, "token": token} for job, token in sampled],
+                samples=[
+                    {
+                        "job_id": job.id,
+                        "token": token,
+                        "published_count": len(job.published_tokens),
+                        "pending_tokens": list(job.pending_tokens),
+                        "sampled_position": job.sampled_position,
+                        "status": job.status,
+                        "finish_reason": job.finish_reason,
+                    }
+                    for job, token in sampled
+                ],
             )
             return
 
@@ -214,16 +225,28 @@ class Batcher:
         self.faults.before_attempt()
 
         for job in jobs:
+            # Durable sampling position: confirmed body + staged pending tail.
+            # The pending tokens take part in this forward pass even though
+            # they are not yet visible as published body.
+            with self.manager.lock:
+                job_step = job.sampled_position
+
             # Memory pressure can be attributed to a specific order.
             try:
-                self.faults.before_job(job.id, completed=len(sampled))
+                self.faults.before_job(
+                    job.id, completed=len(sampled), job_step=job_step
+                )
             except InjectedRoundOOM as exc:
                 exc.discarded_samples = list(discarded_view)  # type: ignore[attr-defined]
                 raise
             try:
                 with self.manager.lock:
-                    history = list(job.prefix) + list(job.published_tokens)
-                    step = len(job.published_tokens)
+                    history = (
+                        list(job.prefix)
+                        + list(job.published_tokens)
+                        + list(job.pending_tokens)
+                    )
+                    step = job.sampled_position
                 token = self.model.next_token(history, job.seed, step)
             except MemoryError as exc:
                 # Genuine allocator OOM inside NumPy: attach partial work.

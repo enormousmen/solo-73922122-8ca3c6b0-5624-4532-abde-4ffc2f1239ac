@@ -160,7 +160,7 @@ def main() -> int:
           f"weights_sha256={info['weights_sha256'][:16]}...")
 
     # ------------------------------------------------------------------
-    banner("场景 1/4: 单跑建立逐 token 基线 (solo baselines)")
+    banner("场景 1/5: 单跑建立逐 token 基线 (solo baselines)")
     baselines: dict[tuple, list[int]] = {}
     for case in CASES + [POISON_CASE]:
         jid = submit(case)
@@ -171,7 +171,7 @@ def main() -> int:
         record(f"solo {case[1]} completed", job["status"] == "succeeded")
 
     # ------------------------------------------------------------------
-    banner("场景 2/4: 四单同时提交 -> 合批运行，结果必须与单跑一致")
+    banner("场景 2/5: 四单同时提交 -> 合批运行，结果必须与单跑一致")
     batch_ids = submit_concurrent(CASES)
     print(f"submitted batch jobs: {batch_ids}")
     batch_jobs = [wait_job(jid) for jid in batch_ids]
@@ -188,7 +188,7 @@ def main() -> int:
           f"{stats['batch_size_committed_counts']}")
 
     # ------------------------------------------------------------------
-    banner("场景 3/4: 一轮抽样完成 2 单后注入 OOM -> 作废本轮 + 4 缩 2 重试")
+    banner("场景 3/5: 一轮抽样完成 2 单后注入 OOM -> 作废本轮 + 4 缩 2 重试")
     oom_ids = submit_concurrent(CASES)
     print(f"submitted OOM-demo jobs: {oom_ids}")
 
@@ -234,7 +234,7 @@ def main() -> int:
     record("all split-recovery continuations token-identical", all_match)
 
     # ------------------------------------------------------------------
-    banner("场景 4/4: 缩到单条仍 OOM -> 只失败该单；清故障后续跑一致")
+    banner("场景 4/5: 缩到单条仍 OOM -> 只失败该单；清故障后续跑一致")
     poison_id = submit(POISON_CASE)
     snap = wait_min_progress([poison_id], minimum=3)[0]
     retained = list(snap["published_tokens"])
@@ -279,6 +279,116 @@ def main() -> int:
            f"tokens={recovered['published_tokens']}")
 
     # ------------------------------------------------------------------
+    banner("场景 5/5: 暂存结束标记尾部 -> 单条 OOM -> 原 /resume 续跑命中标记")
+    # Same deterministic triple as POISON_CASE; its no-stop baseline is
+    # [12,20,19,28,19,9,13,16].  Marker [28,19,9] stages [28] then [28,19]
+    # before the would-be completing token 9.
+    stop_marker = [28, 19, 9]
+    stop_body = baselines[pkey][:3]          # [12, 20, 19]
+    staged_tail = baselines[pkey][3:5]       # [28, 19]
+    staged_position = 5
+
+    _, ref_stop_job = request(
+        "POST",
+        "/v1/completions",
+        {
+            "prefix": POISON_CASE[0],
+            "seed": POISON_CASE[1],
+            "length": POISON_CASE[2],
+            "stop": [stop_marker],
+        },
+    )
+    ref_stop = wait_job(ref_stop_job["id"])
+    record("fault-free stop run ends with finish_reason=stop",
+           ref_stop["status"] == "succeeded"
+           and ref_stop.get("finish_reason") == "stop",
+           f"body={ref_stop['published_tokens']} reason={ref_stop.get('finish_reason')}")
+    record("fault-free stop body excludes the marker",
+           ref_stop["published_tokens"] == stop_body
+           and ref_stop.get("matched_stop") == stop_marker,
+           f"expected {stop_body}")
+
+    _, staged_job = request(
+        "POST",
+        "/v1/completions",
+        {
+            "prefix": POISON_CASE[0],
+            "seed": POISON_CASE[1],
+            "length": POISON_CASE[2],
+            "stop": [stop_marker],
+        },
+    )
+    staged_id = staged_job["id"]
+
+    # Arm immediately but activate only after 5 committed samples, so the
+    # pending tail [28,19] is durably staged before MemoryError is raised.
+    code, _ = request(
+        "POST",
+        "/admin/faults/poison",
+        {"job_id": staged_id, "after_step": staged_position},
+    )
+    record("step-aware poison armed (after_step=5)", code == 201)
+
+    saw_live_tail = False
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        live = request("GET", f"/v1/jobs/{staged_id}", quiet=True)[1]
+        if live.get("pending_tokens") == staged_tail:
+            saw_live_tail = True
+            print("\n捕获运行中的暂存尾部 (published 正文之外的 pending_tokens):")
+            request("GET", f"/v1/jobs/{staged_id}")
+            break
+        if live["status"] == "failed":
+            break
+        time.sleep(0.05)
+    # NOTE: we do not hard-fail purely on missing the short live window under
+    # very fast tick settings; the failed snapshot deterministically retains
+    # the same pending tail and is asserted below.
+
+    staged_failed = wait_job(staged_id, terminal=("failed",))
+    print("\n暂存尾部后单条 OOM 的失败快照:")
+    print(json.dumps(staged_failed, ensure_ascii=False, indent=2)[:1600])
+    record("pending tail [28,19] staged and queryable "
+           + ("(caught live between rounds)" if saw_live_tail
+              else "(preserved on failed snapshot)"),
+           saw_live_tail or staged_failed.get("pending_tokens") == staged_tail,
+           str(staged_failed.get("pending_tokens")))
+    record("staged-tail job failed as out_of_memory_single",
+           staged_failed["status"] == "failed"
+           and staged_failed["error_code"] == "out_of_memory_single")
+    record("OOM 未推进正文: published == [12,20,19]",
+           staged_failed["published_tokens"] == stop_body,
+           str(staged_failed["published_tokens"]))
+    record("最后一轮的待定尾部 [28,19] 保留",
+           staged_failed.get("pending_tokens") == staged_tail,
+           str(staged_failed.get("pending_tokens")))
+    record("抽样位置停在 5 (正文3 + 尾部2)",
+           staged_failed.get("sampled_count") == staged_position,
+           str(staged_failed.get("sampled_count")))
+
+    code, _ = request("DELETE", "/admin/faults")
+    record("memory recovered (faults cleared)", code == 200)
+    code, resume_snap = request("POST", f"/v1/jobs/{staged_id}/resume")
+    record("original /resume requeues from saved position + pending tail",
+           code == 200 and resume_snap["status"] == "queued"
+           and resume_snap.get("pending_tokens") == staged_tail
+           and resume_snap.get("sampled_count") == staged_position,
+           f"pending={resume_snap.get('pending_tokens')} "
+           f"sampled={resume_snap.get('sampled_count')}")
+
+    staged_done = wait_job(staged_id)
+    record("resumed run hits marker and stops",
+           staged_done["status"] == "succeeded"
+           and staged_done.get("finish_reason") == "stop"
+           and staged_done.get("matched_stop") == stop_marker,
+           f"reason={staged_done.get('finish_reason')} "
+           f"matched={staged_done.get('matched_stop')}")
+    record("resumed body + reason identical to fault-free stop solo run",
+           staged_done["published_tokens"] == ref_stop["published_tokens"] == stop_body
+           and staged_done.get("finish_reason") == ref_stop.get("finish_reason"),
+           f"body={staged_done['published_tokens']}")
+
+    # ------------------------------------------------------------------
     banner("汇总")
     failed = [c for c in checks if not c[1]]
     for name, ok, detail in checks:
@@ -287,7 +397,7 @@ def main() -> int:
     if failed:
         print(f"{len(failed)} CHECK(S) FAILED")
         return 1
-    print("ALL KEY SCENARIOS VERIFIED -- 单跑/合批/拆批恢复逐 token 一致")
+    print("ALL KEY SCENARIOS VERIFIED -- 单跑/合批/拆批恢复/暂存尾部续跑逐 token 一致")
     return 0
 
 

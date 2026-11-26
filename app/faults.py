@@ -34,6 +34,10 @@ class FaultController:
         self.oom_times_left: int = 0
         # Jobs whose own forward/allocation always raises OOM.
         self.poison_job_ids: set[str] = set()
+        # Optional durable sampling-position threshold per poisoned job:
+        # the poison only fires once the job has committed at least this many
+        # samples (lets a pending tail be staged before the OOM).
+        self.poison_after_step: dict[str, int] = {}
         self.fired_total = 0
 
     # ------------------------------------------------------------------
@@ -47,19 +51,27 @@ class FaultController:
             self.oom_times_left = int(times)
             return self.status_locked()
 
-    def add_poison(self, job_id: str) -> None:
+    def add_poison(self, job_id: str, after_step: int = 0) -> None:
+        if after_step < 0:
+            raise ValueError("after_step must be >= 0")
         with self.lock:
             self.poison_job_ids.add(job_id)
+            if after_step:
+                self.poison_after_step[job_id] = int(after_step)
+            else:
+                self.poison_after_step.pop(job_id, None)
 
     def remove_poison(self, job_id: str) -> None:
         with self.lock:
             self.poison_job_ids.discard(job_id)
+            self.poison_after_step.pop(job_id, None)
 
     def clear(self) -> None:
         with self.lock:
             self.oom_after_samples = None
             self.oom_times_left = 0
             self.poison_job_ids.clear()
+            self.poison_after_step.clear()
 
     def status(self) -> dict[str, Any]:
         with self.lock:
@@ -70,6 +82,7 @@ class FaultController:
             "oom_after_samples": self.oom_after_samples,
             "oom_times_left": self.oom_times_left,
             "poison_job_ids": sorted(self.poison_job_ids),
+            "poison_after_step": dict(self.poison_after_step),
             "fired_total": self.fired_total,
         }
 
@@ -90,16 +103,27 @@ class FaultController:
             source="armed_oom_round_start",
         )
 
-    def before_job(self, job_id: str, completed: int) -> None:
-        """Raise if this specific order is poisoned (before its sample)."""
+    def before_job(
+        self, job_id: str, completed: int, job_step: Optional[int] = None
+    ) -> None:
+        """Raise if this specific order is poisoned (before its sample).
+
+        A poison armed with ``after_step=N`` stays dormant until the job has
+        durably committed at least ``N`` samples, so a pending tail can be
+        staged deterministically before the memory failure.
+        """
         with self.lock:
             poisoned = job_id in self.poison_job_ids
-        if poisoned:
-            raise InjectedRoundOOM(
-                f"simulated per-order memory allocation failure for job {job_id}",
-                completed_samples=completed,
-                source="poison_job",
-            )
+            threshold = self.poison_after_step.get(job_id, 0)
+        if not poisoned:
+            return
+        if job_step is not None and job_step < threshold:
+            return
+        raise InjectedRoundOOM(
+            f"simulated per-order memory allocation failure for job {job_id}",
+            completed_samples=completed,
+            source="poison_job",
+        )
 
     def after_sample(self, completed: int) -> None:
         """Possibly raise once ``after_samples`` samples finished this attempt."""

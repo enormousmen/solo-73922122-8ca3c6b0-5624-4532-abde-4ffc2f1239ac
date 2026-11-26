@@ -7,13 +7,20 @@ from contextlib import asynccontextmanager
 from typing import Annotated, Any, Optional
 
 from fastapi import FastAPI, HTTPException, Query
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 
 from . import config
 from .batcher import Batcher
 from .faults import EventLog, FaultController
 from .jobs import ConflictError, JobManager
 from .model import FixedSmallLM
+from .stops import (
+    MAX_STOP_SEQUENCES,
+    MAX_STOP_TOKENS,
+    MIN_STOP_TOKENS,
+    StopSequenceError,
+    normalize_stops,
+)
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -104,6 +111,41 @@ class CompletionRequest(BaseModel):
         ),
         description="Number of continuation tokens to produce.",
     )
+    stop: Optional[list[list[int]]] = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "stop",
+            "stops",
+            "stop_sequences",
+            "stop_sequence",
+            "stop_token_ids",
+            "stop_tokens",
+            "stop_ids",
+            "stop_words",
+            "stopwords",
+            "end_sequences",
+            "end_markers",
+            "markers",
+        ),
+        description=(
+            f"Optional stop markers: at most {MAX_STOP_SEQUENCES} sequences of "
+            f"{MIN_STOP_TOKENS}..{MAX_STOP_TOKENS} in-vocabulary token ids "
+            f"(0..{config.VOCAB_SIZE - 1}). A bare flat list is accepted as a "
+            "single marker. Markers match only the continuation."
+        ),
+    )
+
+    @field_validator("stop", mode="before")
+    @classmethod
+    def _validate_stop_payload(cls, value: Any) -> Optional[list[list[int]]]:
+        if value is None:
+            return None
+        try:
+            normalized = normalize_stops(value, config.VOCAB_SIZE)
+        except StopSequenceError as exc:
+            # ValueError -> Pydantic validation error -> HTTP 422.
+            raise ValueError(str(exc)) from exc
+        return [list(marker) for marker in normalized]
 
 
 class OOMRoundFault(BaseModel):
@@ -117,6 +159,17 @@ class OOMRoundFault(BaseModel):
 
 class PoisonFault(BaseModel):
     job_id: str = Field(..., min_length=1)
+    after_step: int = Field(
+        0,
+        ge=0,
+        validation_alias=AliasChoices(
+            "after_step", "after_samples", "at_step", "min_sampled_position"
+        ),
+        description=(
+            "Only poison once the job has durably committed this many samples "
+            "(0 = immediately). Lets a pending tail stage before the OOM."
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -173,13 +226,16 @@ def list_events(limit: int = Query(100, ge=1, le=500)) -> dict[str, Any]:
 @app.post("/v1/generate", status_code=200, include_in_schema=False)
 @app.post("/generate", status_code=200, include_in_schema=False)
 def create_completion(req: CompletionRequest) -> dict[str, Any]:
-    job = manager.create(prefix=req.prefix, seed=req.seed, length=req.length)
+    job = manager.create(
+        prefix=req.prefix, seed=req.seed, length=req.length, stops=req.stop
+    )
     events.emit(
         "job_submitted",
         job_id=job.id,
         prefix=list(req.prefix),
         seed=req.seed,
         length=req.length,
+        stop_sequences=[list(w) for w in job.stop_sequences],
     )
     batcher.notify()
     snap = manager.snapshot(job.id)
@@ -244,8 +300,13 @@ def arm_oom_round(fault: OOMRoundFault) -> dict[str, Any]:
 def poison_job(fault: PoisonFault) -> dict[str, Any]:
     if manager.get(fault.job_id) is None:
         raise HTTPException(status_code=404, detail=f"unknown job_id {fault.job_id!r}")
-    faults.add_poison(fault.job_id)
-    events.emit("fault_armed", kind="poison_job", job_id=fault.job_id)
+    faults.add_poison(fault.job_id, after_step=fault.after_step)
+    events.emit(
+        "fault_armed",
+        kind="poison_job",
+        job_id=fault.job_id,
+        after_step=fault.after_step,
+    )
     return {"armed": True, "faults": faults.status()}
 
 

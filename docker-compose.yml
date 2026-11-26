@@ -39,3 +39,18 @@ services:
     volumes:
       - ./demo:/demo:ro
     command: ["python", "/demo/demo.py"]
+
+  # Focused stop-marker demo: staged pending tail -> singleton OOM -> resume.
+  #   docker compose --profile demo run --rm demo-stop
+  demo-stop:
+    image: python:3.11-slim
+    profiles: ["demo"]
+    depends_on:
+      continuation-api:
+        condition: service_healthy
+    environment:
+      BASE_URL: "http://continuation-api:8000"
+      POLL_INTERVAL: "0.1"
+    volumes:
+      - ./demo:/demo:ro
+    command: ["python", "/demo/stop_oom_demo.py"]
