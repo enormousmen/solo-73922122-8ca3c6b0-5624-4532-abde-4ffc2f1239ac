@@ -1,0 +1,41 @@
+services:
+  continuation-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gsb-continuation-api:latest
+    container_name: continuation-api
+    ports:
+      - "8000:8000"
+    environment:
+      # Up to 4 orders are combined into each round.
+      MAX_BATCH_SIZE: "4"
+      # Slow enough to watch per-round progress in the demo.
+      BATCH_TICK_SECONDS: "0.4"
+      BATCH_LINGER_SECONDS: "0.2"
+      SAMPLING_TEMPERATURE: "1.0"
+      LOG_LEVEL: INFO
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status == 200 else 1)"
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  # One-shot demo runner: waits for the API, then exercises the key scenarios.
+  #   docker compose --profile demo run --rm demo
+  demo:
+    image: python:3.11-slim
+    profiles: ["demo"]
+    depends_on:
+      continuation-api:
+        condition: service_healthy
+    environment:
+      BASE_URL: "http://continuation-api:8000"
+    volumes:
+      - ./demo:/demo:ro
+    command: ["python", "/demo/demo.py"]
